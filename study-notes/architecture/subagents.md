@@ -10,6 +10,21 @@ Codex 里确实有明确的"子智能体"概念，代码中叫 **multi-agent / c
 
 所以子智能体不是一个轻量函数调用，而是一个**完整的、独立的会话线程**（有自己的历史、rollout 文件、模型配置、工具集），只是带着"我是谁派生的"这层身份（`SessionSource::SubAgent`）。同一个用户会话里所有线程组成一棵**智能体树（agent tree）**。
 
+```mermaid
+flowchart TB
+    subgraph Tree["一个用户会话 = 一棵智能体树（共享 LocalAgentRuntime）"]
+        Root["根线程 /root<br/>depth 0<br/>用户直接对话"]
+        A["子智能体 /root/research<br/>depth 1, role=explorer"]
+        B["子智能体 /root/tests<br/>depth 1, role=default"]
+        C["孙智能体 /root/research/deep<br/>depth 2<br/>需要调大 agent_max_depth"]
+        Root -->|spawn_agent| A
+        Root -->|spawn_agent| B
+        A -.->|spawn_agent| C
+    end
+    Shared[("树级共享：<br/>AgentRegistry 注册表<br/>Mailboxes 邮箱<br/>执行槽 / 线程上限<br/>token 预算 / service tier")]
+    Tree --- Shared
+```
+
 ## 2. 两代协议：V1 与 V2/V3
 
 `protocol/src/protocol.rs` 里的 `MultiAgentVersion` 枚举：`Disabled / V1 / V2 / V3`，`uses_v2_runtime()` 对 V2、V3 返回 true。
@@ -26,23 +41,37 @@ Codex 里确实有明确的"子智能体"概念，代码中叫 **multi-agent / c
 
 ## 3. 核心组件分层
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│ 模型（LLM）调用工具：spawn_agent / send_message / wait_agent … │
-└──────────────────────────────┬──────────────────────────────┘
-                               ▼
-  工具层  core/src/tools/handlers/multi_agents*.rs
-          解析参数、深度检查、准备子配置、发出 CollabAgentToolCall / SubAgentActivity 事件
-                               ▼
-  配置层  core/src/agent/child_config.rs + agent/role.rs
-          从父回合"快照"出子 Config，叠加 role / model 覆盖，回填运行时权限
-                               ▼
-  控制层  trait AgentControl（agent/api.rs）
-          ├─ LocalAgentControl（agent/control.rs + agent/control/*）本地实现
-          └─ Host 实现（agent/host/*）由嵌入方（如 app-server 宿主）托管
-                               ▼
-  线程层  ThreadManager::spawn_child_thread（core/src/thread_manager.rs）
-          真正创建 CodexThread / Session，继承鉴权、MCP 扩展、exec policy
+```mermaid
+flowchart TB
+    LLM["模型 LLM<br/>调用 spawn_agent / send_message / wait_agent ..."]
+    subgraph L1["工具层 core/src/tools/handlers/"]
+        V1["multi_agents/<br/>V1 工具"]
+        V2["multi_agents_v2/ + thread_spawn.rs<br/>V2/V3 工具"]
+    end
+    subgraph L2["配置层"]
+        CC["agent/child_config.rs<br/>prepare_agent_spawn_config"]
+        Role["agent/role.rs<br/>角色 TOML 覆盖"]
+    end
+    subgraph L3["控制层 trait AgentControl（agent/api.rs）"]
+        Local["LocalAgentControl<br/>agent/control.rs + control/*"]
+        Host["Host 实现<br/>agent/host/*"]
+        Reg["AgentRegistry"]
+        Mail["Mailboxes"]
+    end
+    subgraph L4["线程层"]
+        TM["ThreadManager::spawn_child_thread"]
+        Child["子 CodexThread / Session"]
+    end
+    UI["前端 TUI / app-server<br/>CollabAgentToolCall / SubAgentActivity 事件"]
+
+    LLM --> V1 & V2
+    V1 & V2 --> CC
+    CC --> Role
+    V1 & V2 -->|"spawn / send / interrupt"| Local
+    V1 & V2 -.->|宿主托管时| Host
+    Local --> Reg & Mail
+    Local --> TM --> Child
+    V1 & V2 -->|事件| UI
 ```
 
 ### 3.1 `AgentControl` trait —— 智能体树的"控制面"
@@ -112,6 +141,65 @@ Codex 里确实有明确的"子智能体"概念，代码中叫 **multi-agent / c
    10. `notify_thread_created` 通知客户端有新线程可订阅；V1 下启动 **completion watcher**。
 7. **工具返回**：`{ agent_id, nickname }`（V2 返回 `task_name` 路径，可配置隐藏昵称），并发出 `CollabAgentToolCall { status: Completed }`。
 
+### 派生时序图
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as 父线程模型
+    participant H as spawn_agent 工具<br/>(handlers/multi_agents/spawn.rs)
+    participant CC as child_config.rs
+    participant AC as LocalAgentControl<br/>(control/spawn.rs)
+    participant R as AgentRegistry
+    participant TM as ThreadManager
+    participant C as 子线程
+    participant UI as 前端
+
+    M->>H: spawn_agent(message, agent_type, model, fork_context)
+    H->>H: 深度检查 next_thread_spawn_depth
+    H->>CC: prepare_agent_spawn_config
+    CC-->>H: 子 Config（已回填审批/沙箱/cwd）
+    H->>UI: CollabAgentToolCall InProgress
+    H->>AC: spawn(SpawnRequest)
+    AC->>AC: admit_start + 检查执行容量
+    AC->>R: reserve_spawn_slot + 分配昵称/路径
+    AC->>AC: 继承环境/插件/exec policy<br/>fork 时复制并清洗父历史
+    AC->>AC: 持久化 父→子 边
+    AC->>TM: spawn_child_thread(StartThreadOptions)
+    TM-->>AC: NewThread
+    AC->>C: send_input 初始任务
+    activate C
+    AC->>R: reservation.commit
+    AC->>UI: notify_thread_created
+    AC->>AC: V1 启动 completion watcher
+    AC-->>H: (LiveAgent, ThreadConfigSnapshot)
+    H->>UI: CollabAgentToolCall Completed
+    H-->>M: {agent_id, nickname}
+    Note over C: 子线程独立运行模型/工具回合
+    deactivate C
+```
+
+### 子智能体状态
+
+```mermaid
+stateDiagram-v2
+    [*] --> Reserved: reserve_spawn_slot
+    Reserved --> [*]: 中途失败，析构自动回滚
+    Reserved --> Running: commit + 初始输入
+    Running --> Idle: 回合结束（结果进父邮箱）
+    Idle --> Running: followup_task / send_input
+    Idle --> Unloaded: V2 residency 卸载
+    Unloaded --> Idle: ensure_v2_agent_loaded 重新加载
+    Running --> Interrupted: interrupt_agent
+    Interrupted --> Idle
+    Running --> Errored
+    Idle --> Shutdown: close_agent / stop_agent
+    Errored --> [*]
+    Shutdown --> [*]
+```
+
+> 状态图是按代码行为画的示意图，不是一一对应的枚举。真实的 `AgentStatus` 定义在 `protocol` crate。
+
 之后的阶段：
 
 - **运行**：子线程是独立 `CodexThread`，自己调模型、调工具、可能请求审批。
@@ -140,7 +228,27 @@ Codex 里确实有明确的"子智能体"概念，代码中叫 **multi-agent / c
   - V3 的成功结果**不会**自动转发（"V3 workers report successful results themselves"），子智能体要自己发消息汇报；失败（如被 Guardian 拒绝太多次 `TooManyDenials`）仍会通知。
 - 注意 `trigger_turn: false`：结果进入父亲的**邮箱**，不会强行打断父亲；父亲在下一回合开始时或通过 `wait_agent` 拿到它。
 
-### 5.3 邮箱与等待
+### 5.3 通信流程图
+
+```mermaid
+flowchart LR
+    subgraph Parent["父线程"]
+        PM["模型"]
+        PBox[("父邮箱")]
+    end
+    subgraph Child["子线程"]
+        CM["模型"]
+        CBox[("子邮箱")]
+    end
+    PM -->|"send_message<br/>QueueOnly，不唤醒"| CBox
+    PM -->|"followup_task / send_input<br/>TriggerTurn，唤醒新回合"| CM
+    CBox -->|下一回合读入历史| CM
+    CM -->|"回合结束 turn_finished<br/>或 V1 completion watcher"| Res["InterAgentCommunication<br/>kind=Result, trigger_turn=false"]
+    Res --> PBox
+    PBox -->|"wait_agent 被唤醒<br/>或下一回合读入"| PM
+```
+
+### 5.4 邮箱与等待
 
 - `agent/control/mailbox.rs`：每个线程一个 `Mailbox { pending, state: watch::Sender<bool> }`。线程被卸载时邮件保留在这里，重新加载后再交付。
 - `agent_communication.rs`：只有"写入历史"才算消费了邮件；`AgentCommunicationKind` 区分 `Spawn / Message / ParentMessage / Followup / Result / CompletionWatcher`，用于诊断和遥测。
@@ -166,6 +274,21 @@ Codex 里确实有明确的"子智能体"概念，代码中叫 **multi-agent / c
    - `spawn_environment_ids`
 
    注释解释了原因：这些值由"活着的回合"决定而不是持久化配置，不回填的话子智能体会和父亲在审批、cwd、沙箱上不一致。因为它在角色之后执行，**角色无法放宽审批和沙箱**。
+
+```mermaid
+flowchart TB
+    P["父回合生效 Config<br/>turn.config"] --> S1["1 build_agent_spawn_config<br/>克隆 + 刷新模型/推理/指令"]
+    S1 --> S2["2 模型覆盖<br/>spawn_agent 参数 或 agent_default_subagent_*"]
+    S2 --> S3["3 service tier<br/>默认继承父线程"]
+    S3 --> S4["4 角色 TOML 覆盖<br/>只能定制或收窄"]
+    S4 --> S5["5 apply_spawn_agent_runtime_overrides<br/>强制回填父回合：<br/>approval_policy / approvals_reviewer<br/>cwd / permission_profile / environment_ids"]
+    S5 --> E["环境继承<br/>权限取父子交集 intersect_effective_permission_profiles"]
+    E --> T["spawn_child_thread<br/>继承鉴权 / MCP 扩展 / exec policy"]
+    T --> Child["子线程最终配置"]
+    style S5 fill:#ffe9a8,stroke:#c90
+```
+
+第 5 步放在角色之后，这就是"角色无法放宽审批和沙箱"的原因。
 
 ### 6.2 运行时继承：`ThreadManager::spawn_child_thread`
 

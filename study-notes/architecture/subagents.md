@@ -348,6 +348,12 @@ flowchart TB
 | 共享类型 | `core/src/agent/types.rs`、`protocol/src/protocol.rs`（`SubAgentSource`、`MultiAgentVersion`） |
 | 宿主托管实现 | `core/src/agent/host/` |
 | 一次性委托（review） | `core/src/codex_delegate.rs`、`core/src/tasks/review.rs` |
+| 智能体路径 | `protocol/src/agent_path.rs`（`AgentPath::join` / `resolve`） |
+| 子智能体列表注入上下文 | `core/src/session/world_state.rs`（`child_agent_paths`） |
+| 父子关系持久化 | `agent-graph-store/`、`state/src/runtime/threads.rs`（`thread_spawn_edges` 表） |
+| 恢复 | `core/src/agent/control/spawn.rs`（`resume_agent_tree_from_rollout`、`restore_v2_agent_metadata`）、`core/src/agent/control/resume.rs` |
+| 关闭级联 | `core/src/agent/control/legacy.rs`（`close_agent`、`shutdown_descendants`） |
+| 树关闭 / 挂起 | `core/src/agent/control/runtime.rs`（`request_shutdown` / `request_suspension`）、`core/src/thread_manager/shutdown.rs`（`suspend_agent_tree`） |
 
 ## 10. 设计要点小结
 
@@ -357,3 +363,186 @@ flowchart TB
 4. **异步、基于邮箱的通信**：结果默认不打断父亲，而是排进邮箱；`wait_agent` 显式等待。
 5. **RAII 式资源管理**：`reservation`、`PendingSpawn`、`AgentExecutionGuard` 都靠析构自动回滚/释放，保证派生中途失败不泄漏槽位。
 6. **V2 面向规模**：路径寻址、常驻上限与卸载/重载，让一棵树可以有更多"工人"而不一直占内存。
+
+## 11. 深入专题（问答整理）
+
+> 以下来自阅读源码时的追问。标注"推断"的部分是根据代码结构推出来的，没有实际运行验证。
+
+### 11.1 父子智能体是父子文件夹吗？会不会互相覆盖文件？
+
+**不是文件夹。** `/root/research` 这样的路径只是逻辑名字（`AgentPath`），用来在智能体树里寻址，磁盘上不会因此建目录。
+
+**父子共享同一个工作目录。** 子智能体的 `cwd` 直接继承父回合（`apply_spawn_agent_runtime_overrides`），所有智能体在同一个容器、同一个文件系统、同一个 cwd 里读写，改动立刻互相可见。
+
+**防止互相覆盖靠提示词，不靠代码隔离或加锁：**
+
+- V2 提示词明确告诉模型："All agents share the same directory… edits made by one agent are immediately visible to all other agents"（`prompts/src/multi_agent_instructions.rs`）。
+- 派生工具说明要求父智能体拆任务时 "each delegated task has a disjoint write set"（每个子任务改的文件不重叠），子智能体完成后要列出改过的文件（`core/src/tools/handlers/multi_agents_spec.rs` 约 798 行）。
+- 内置 `explorer` 角色定位为只读分析。
+
+如果两个智能体真去改同一个文件，后写的覆盖先写的，系统不会拦截。这是一个取舍：用"共享目录、改动立刻可见"换简单，代价是要靠任务拆分避免冲突。
+
+### 11.2 为什么 V2 用路径寻址？
+
+**怎么拼出来的：** 子路径 = 父路径 + 模型派生时自己起的 `task_name`（`AgentPath::join`）。名字只能用小写字母、数字和下划线，`root`、`.`、`..` 是保留字，不能含 `/`。`resolve` 支持绝对路径（以 `/` 开头）和相对路径（相对于调用者自己的路径，例如父亲写 `worker` 就是指自己名下的 `worker`）。注册表维护"路径 → 线程 ID"映射（`agent_id_for_path`），底层运行时仍然按线程 ID 工作。
+
+**一个常见误解：** 模型不需要"记住"名字。V2 每一轮都会由 Core 把当前线程的直接子智能体列表注入模型的环境上下文（`core/src/session/world_state.rs` 约 200 行，`child_agent_paths` → `format_agent_paths`），上下文压缩后下一轮也会重新给出。V1 也会注入一份列表，只是格式不同。
+
+既然两种方式都靠上下文里的列表，路径比 UUID 好在：
+
+1. **有语义**：名字是模型自己起的（如 `research`、`fix_tests`），和任务一一对应；UUID 只说明"有这么个智能体"，它是干什么的还得另外记。
+2. **好抄写**：调用工具时要把目标原样写进参数，抄一个短单词比抄 36 位十六进制串可靠得多，抄错一位 UUID 就找不到了。
+3. **层级自带**：去掉最后一段就是父路径，V2 结果回传就是这样找父亲的（`completion.rs` 中的 `rsplit_once('/')`）。
+4. **天然作用域**：相对名字只在自己子树里解析，不同父亲各有一个 `worker` 也不冲突。
+5. **身份稳定**：V2 子智能体会被卸载/重载，路径不随运行时是否在内存而变化。
+
+**关于"批量查询"要说清楚：** 用 UUID 加父子关系表一样能查出整棵子树，路径并没有带来系统做不到的新能力。区别在于：
+
+- 对模型：`list_agents(path_prefix="research")` 一次调用、一个有语义的字符串就够了，不需要先查 ID 再查子孙。
+- 对实现：`list_agents`（`core/src/agent/control.rs` 约 420 行）不查数据库，而是遍历内存注册表、按路径排序、用字符串前缀过滤（`agent_matches_prefix`），省掉了沿父子关系逐层递归查找。
+
+一句话：**线程 ID 给机器用，路径给模型和人用。**
+
+### 11.3 子智能体持久化了哪些数据？
+
+每个子智能体都是一个完整线程，持久化内容和普通会话一样，再多几项身份字段：
+
+| 存储 | 内容 | 位置 |
+|---|---|---|
+| 会话记录文件（rollout，JSONL） | 完整对话历史和工具调用；开头的 `SessionMeta` 记录 `parent_thread_id`、`source`（`SubAgent(ThreadSpawn{…})`）、`agent_path`、`agent_nickname`、`agent_role`、`cwd`、模型提供方、base instructions、动态工具，fork 时还有 `forked_from_id` | `protocol/src/protocol.rs` 的 `SessionMeta` |
+| SQLite `state_5.sqlite` 的 `threads` 表 | 每线程一行：`agent_path`、`agent_nickname`、`agent_role`、`model`、`reasoning_effort`、`cwd`、`sandbox_policy`、`approval_mode`、`tokens_used`、rollout 路径等 | `state/src/runtime/threads.rs` |
+| 同库的 `thread_spawn_edges` 表 | `parent_thread_id`、`child_thread_id`（主键）、`status`（Open / Closed） | 写入入口 `agent-graph-store`（"Storage-neutral parent/child topology"） |
+| **不持久化** | 注册表、邮箱、执行槽、预算计数 | 只在内存里，恢复时重建 |
+
+数据库默认放在 Codex 主目录（`~/.codex`）下（推断，可通过 `sqlite_home` 配置或环境变量修改）。临时会话（ephemeral）不写 `thread_spawn_edges`。
+
+三样东西各管一件事：**关系表回答"树长什么样"，rollout 回答"每个节点聊到哪了"，`threads` 表回答"每个节点是谁"。**
+
+### 11.4 崩溃重启后子智能体怎么恢复？
+
+**派生时先落盘，保证磁盘状态一致**（`spawn_agent_internal`）：
+
+- 创建子线程**之前**先把"父→子"边以 Open 状态写进 `thread_spawn_edges`，写失败就不创建线程。
+- fork 出来的子线程要等 rollout 真正写到磁盘（`ensure_rollout_materialized`）才算派生成功。
+- 派生中途失败时，`PendingSpawn` 析构把边改成 Closed，并保证 "A pending Open write must finish before cleanup writes Closed"（`spawn_guard.rs`）。所以库里不会出现"Open 但没有对应线程"的边。
+
+**V1：重启时把整棵树全部拉起**（`resume_agent_tree_from_rollout`）：
+
+1. 先从 rollout 恢复父线程本身。
+2. 广度优先遍历：查父线程所有 Open 的子线程，用各自的 rollout 恢复成活线程，再继续往下查；`visited` 集合防重复。
+3. 每个子线程从 `threads` 表读回路径、昵称、角色，重新在注册表占位，重新继承父线程环境和 exec policy，重启 completion watcher，补写一次边。
+4. `ensure_resume_history_in_session` 校验子线程属于当前会话，否则当作不存在。
+5. 某个子线程恢复失败只打 warn，跳过这一支，不影响其他分支。
+
+**V2：只恢复身份，线程按需加载**（`thread_manager.rs` 约 3001 行 → `restore_v2_agent_metadata`）：
+
+- 根线程恢复时查出所有 Open 的子孙，`restore_agent_identities` 按树的顺序读元数据（最多 8 个并发读），**只在注册表里登记身份，不启动线程**。
+- 之后有人给某个子智能体发消息时，`ensure_v2_agent_loaded` 才从 rollout 加载它，和平时空闲卸载后再加载是同一条路径。也就是说，V2 崩溃恢复后整棵树都处于"已卸载"状态。
+- 好处：树很大时重启快，也不会一下占满并发上限。
+
+**关闭过的子智能体不会被恢复：** `close_agent` 把边改成 Closed，两种恢复方式都只看 Open。
+
+```mermaid
+flowchart TB
+    Crash["进程重启，恢复根会话"] --> Ver{"multi-agent 版本"}
+    Ver -->|V1| BFS["resume_agent_tree_from_rollout<br/>BFS 遍历 Open 边"]
+    BFS --> Each["每个子线程：<br/>读 threads 表恢复身份<br/>读 rollout 恢复历史<br/>重建注册表、watcher"]
+    Each --> Live["整棵树都是活线程"]
+    Ver -->|V2/V3| Meta["restore_v2_agent_metadata<br/>只登记路径/昵称/角色/ID"]
+    Meta --> Cold["整棵树处于已卸载状态"]
+    Cold -->|"有人 send_message / followup_task"| Load["ensure_v2_agent_loaded<br/>从 rollout 按需加载"]
+    DB[("state_5.sqlite<br/>threads + thread_spawn_edges")] -.-> BFS & Meta
+    RO[("rollout JSONL")] -.-> Each & Load
+```
+
+**局限（推断）：**
+
+- **回合跑到一半崩溃**：子线程只能恢复到最后写盘的位置，停在空闲状态，不会自动把那个回合跑完。`session/daemon_recovery.rs` 处理"被中断的回合"，但看注释是针对守护进程的计划内重启，还有 TODO 未完成。
+- **结果可能丢**：邮箱在内存里。子智能体已完成、结果还没写进父线程历史时进程**突然崩溃**，这条结果可能丢失，父智能体恢复后可能要用 `list_agents` / `wait_agent` 重新确认。计划内挂起（见 11.7）不会丢。
+
+### 11.5 父子智能体的生命周期是什么关系？
+
+概括：**创建时从属于父亲，运行时各自独立，关闭时向下级联。**
+
+**创建——从属：**
+
+- 子智能体只能由父亲的某个回合派生，配置、权限、cwd 是派生那一刻的快照。
+- 之后父亲再改配置不会同步给子智能体，唯一例外是 service tier（`propagate_config_update` 同步到整棵树）。
+
+**运行——独立：**
+
+- `spawn_agent` 一返回父亲就继续干活，子智能体在后台跑；父亲回合结束，子智能体**不会**跟着结束。
+- 子智能体结束只是往父亲邮箱投一条结果，不打断父亲。
+- `interrupt_agent` 只中断目标那一个，`interrupt.rs` 里没有连带中断子孙的逻辑。
+- V2 空闲子智能体可以单独卸载，父亲不受影响；但重新加载要经过它**仍然活着的直接父亲**（`ensure_child_loaded`），从挂起恢复时会先恢复祖先链。
+
+**关闭——向下级联：**
+
+- `close_agent(X)` 关掉 X，再关掉内存树里 X 所有活着的子孙（`legacy.rs` 的 `shutdown_descendants`），并把 X 的边标为 Closed。
+- 反过来不成立：子智能体结束或被关闭，父亲不受影响。
+- **整棵树关闭**（根会话退出）：`request_shutdown` 触发取消信号，树里所有正在跑的回合以 `TurnAborted` 中止（`session/mod.rs` 约 752 行），邮箱关闭。这时子智能体的 Shutdown 不会当作"结果"报给父亲（"Tree shutdown is a lifecycle handoff, not a child result"）。
+
+```mermaid
+flowchart LR
+    PT["父回合"] -->|spawn_agent| C["子智能体<br/>后台运行"]
+    PT -->|继续/结束| PT2["父亲后续回合"]
+    C -->|结果投递| MB[("父邮箱")]
+    MB -.->|下一回合读入| PT2
+    Close["close_agent(父)"] ==>|级联| C
+    Close ==>|级联| GC["孙智能体"]
+    C -.->|spawn_agent| GC
+    Root["根会话退出<br/>request_shutdown"] ==>|全树回合 TurnAborted<br/>邮箱关闭| C & GC & PT2
+    Int["interrupt_agent(父)"] -->|只影响父亲| PT2
+```
+
+### 11.6 邮箱是什么？
+
+邮箱就是**每个智能体线程在内存里的消息队列**，存"别人发给它、它还没读到"的消息（`core/src/agent/control/mailbox.rs`）。
+
+- **结构**：整棵树共用一个 `Mailboxes`（线程 ID → `Mailbox`）。每个 `Mailbox` 有 `pending`（待读消息）和 `state`（`watch` 通道里的一个布尔值，表示"有没有未读"）。
+- **谁放进去**：子智能体完成后的结果；V2 里别人用 `send_message`（`QueueOnly`，不唤醒）发来的消息。消息格式是 `InterAgentCommunication`，带发送方路径、接收方路径和内容。
+- **谁取出来**：接收方下一次开始回合时把消息写进自己的历史，模型才"看到"。"Only history commitment consumes mail"——只有写进历史才算读过。
+- **`wait_agent` 等的是什么**：V2 的 `wait_agent` 就是盯着"有没有未读"这个信号，一有新邮件就醒，否则超时返回。
+- **为什么需要**：没有邮箱就只能把消息硬塞进对方正在跑的回合（打断思路），对方被卸载时消息也没地方放。有了邮箱，发送方投完就走，接收方方便时再读；线程卸载时邮件保留，加载回来后照常交付。
+- **比方**：`send_message` 是往信箱塞一封信，`followup_task` 是直接敲门把人叫起来干活。
+
+### 11.7 挂起是什么？什么时候用？
+
+挂起是**把整棵智能体树"冻结并存档"再停掉**，以后能在新进程里按原样接着来。和"关闭"的区别：关闭就是结束，挂起是为了以后恢复。
+
+`ThreadManager::suspend_agent_tree`（`core/src/thread_manager/shutdown.rs` 约 157 行）的步骤：
+
+1. **检查能否挂起**：根线程要有可持久化的记录写入器，当前回合要是普通任务；例如正在做上下文压缩这类特殊任务时返回 `None`，调用方改走普通关闭。
+2. **记下未完成的工作**：根线程和 V2 具名子智能体当时正在跑的回合 ID，存进 `SuspendedAgentTree`（`root_turn_id`、`child_turns`、`wake_root_after`）。
+3. **结果先落盘**：已完成的子智能体把还没交付的结果写进父亲**持久化的历史**（`save_results_after_eviction`），空闲成员正常关闭，然后关掉所有记录写入器，保证磁盘状态完整。
+4. **恢复**：调用方在新的根线程下用 `load_suspended_agent` 按原身份加载子智能体及其祖先链，**不自动开始模型回合**；是否接着跑由调用方根据第 2 步的信息决定。`wake_root_after` 用于：挂起期间有结果落进根线程历史时，唤醒根线程处理。
+
+```mermaid
+sequenceDiagram
+    participant Host as 宿主程序
+    participant TM as ThreadManager
+    participant RT as LocalAgentRuntime
+    participant Disk as 磁盘（rollout / SQLite）
+    Host->>TM: suspend_agent_tree(root)
+    TM->>TM: 检查根线程可持久化、当前是普通任务
+    TM->>RT: request_suspension(root)
+    RT->>RT: 记录进行中的回合 → SuspendedAgentTree
+    RT->>Disk: 已完成子智能体的结果写入父亲历史
+    RT->>RT: 取消全树回合、关闭写入器和邮箱
+    TM-->>Host: SuspendedAgentTree
+    Note over Host: 升级 / 迁移 / 回收内存
+    Host->>TM: （新进程）恢复根线程
+    Host->>TM: load_suspended_agent(root, child)
+    TM->>Disk: 按原身份加载子智能体及祖先链
+    TM-->>Host: 子线程就绪，不自动开始回合
+```
+
+**什么时候用到：** 整个仓库里 `suspend_agent_tree` 只作为 `ThreadManager` 的公开接口暴露，**除测试外没有调用方**，所以它是留给嵌入 Codex 的外部宿主程序用的。按设计**推断**典型场景是：
+
+- 服务端升级或重启：托管 Codex 的进程换新版本，不想丢掉用户的会话和后台子智能体。
+- 把会话迁移到另一台机器或另一个进程。
+- 资源回收：长时间不活跃的会话先存档、释放内存，用户回来再恢复。
+
+本地 CLI / TUI 正常退出走的是普通关闭，用不到挂起。
+
+一句话：**邮箱解决"消息先放着，对方有空再读"，挂起解决"进程要停，但工作不能丢"。**
